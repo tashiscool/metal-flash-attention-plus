@@ -20,6 +20,13 @@ public extension GEMMKernel {
 }
 
 public extension GEMMKernel {
+  private static func shaderCompileOptions() -> MTLCompileOptions {
+    let options = MTLCompileOptions()
+    // GEMM headers include bfloat helper paths; compile with MSL 3.1.
+    options.languageVersion = .version3_1
+    return options
+  }
+
   // Register this problem configuration in the cache.
   static func register(descriptor: GEMMDescriptor) {
     guard pipelineCache[descriptor] == nil else {
@@ -52,7 +59,7 @@ public extension GEMMKernel {
       } else {
         let kernel = GEMMKernel(descriptor: kernelDescriptor)
         let source = kernel.createSource()
-        let library = try! device.makeLibrary(source: source, options: nil)
+        let library = try! device.makeLibrary(source: source, options: shaderCompileOptions())
 
         let output = (kernel, library)
         GEMMKernel.libraryCache[kernelDescriptor] = output

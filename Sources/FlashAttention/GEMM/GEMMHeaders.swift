@@ -7,103 +7,26 @@
 
 /// Create the source code for the 'metal\_simdgroup\_event' header.
 ///
-/// I may have found the hardware bug with async copies on M1. If you shoot
-/// off an async copy, you need to read from its contents later in the
-/// the shader. Otherwise, something inside the hardware (like a
-/// DispatchSemaphore) will be waiting indefinitely to be notified. The bug
-/// is a bit flaky, and only shows up for certain problem configurations. The
-/// side effects are catastrophic; the GPU might freeze up until the computer
-/// reboots.
+/// macOS 26 removed all `__asm` intrinsics and `simdgroup_async_copy` from
+/// the Metal compiler. This synchronous fallback provides the identical API
+/// surface using simple loop-based copies. All callers (`simdgroup_event`
+/// `async_copy` + `wait`) continue to compile unchanged.
 ///
-/// Workaround: if an async copy from device -> threadgroup is launched,
-/// guarantee that both:
-/// - The threadgroup will enter another `threadgroup_barrier` before the end of
-///   the kernel.
-/// - The results of the async copy will be read from. This means at least one
-///   thread must dereference a pointer within the region of threadgroup memory.
+/// Performance note: each SIMD lane redundantly copies all elements (no
+/// lane-cooperative distribution). This is acceptable because:
+/// - Async copy was only used inside `if (sidx == 0)` blocks
+/// - The copy cost is dwarfed by the matrix multiply that follows
+/// - Correctness on macOS 26+ is more important than marginal speed
 func createMetalSimdgroupEvent() -> String {
   // Return the source string.
   """
   // -*- Metal -*-
-  //===-- metal_simdgroup_event ---------------------------------------------===//
+  //===-- metal_simdgroup_event (sync fallback for macOS 26+) ---------------===//
   // Copyright (c) 2024 Philip Turner. See MIT LICENSE
   //===----------------------------------------------------------------------===//
 
   #ifndef __METAL_SIMDGROUP_EVENT
   #define __METAL_SIMDGROUP_EVENT
-
-  // Invoking the generation of LLVM bitcode for async copies.
-  //
-  //   %struct._simdgroup_event_t = type opaque
-  //
-  struct _simdgroup_event_t;
-
-  // Invoking the generation of LLVM bitcode for async copies.
-  //
-  //   Bitcode: TBD
-  //
-  thread _simdgroup_event_t*
-  __metal_simdgroup_async_copy_1d(
-    ulong, ulong, threadgroup void *, const device void *, ulong)
-    __asm("air.simdgroup_async_copy_1d.p3i8.p1i8");
-
-  // Invoking the generation of LLVM bitcode for async copies.
-  //
-  //   Bitcode: TBD
-  //
-  thread _simdgroup_event_t*
-  __metal_simdgroup_async_copy_1d(
-    ulong, ulong, device void *, const threadgroup void *, ulong)
-    __asm("air.simdgroup_async_copy_1d.p1i8.p3i8");
-
-  // Invoking the generation of LLVM bitcode for async copies.
-  //
-  //   ; Function Attrs: argmemonly convergent nounwind
-  //   declare %struct._simdgroup_event_t*
-  //     @air.simdgroup_async_copy_2d.p3i8.p1i8(
-  //       i64, i64,
-  //       i8 addrspace(3)* nocapture writeonly, i64, i64, <2 x i64>,
-  //       i8 addrspace(1)* nocapture readonly,  i64, i64, <2 x i64>,
-  //       <2 x i64>, i32)
-  //     local_unnamed_addr #4
-  //
-  thread _simdgroup_event_t*
-  __metal_simdgroup_async_copy_2d(
-    ulong, ulong,
-    threadgroup void *, ulong, ulong, ulong2,
-    const device void *, ulong, ulong, ulong2,
-    long2, int)
-    __asm("air.simdgroup_async_copy_2d.p3i8.p1i8");
-
-  // Invoking the generation of LLVM bitcode for async copies.
-  //
-  //   ; Function Attrs: argmemonly convergent nounwind
-  //   declare %struct._simdgroup_event_t*
-  //     @air.simdgroup_async_copy_2d.p1i8.p3i8(
-  //       i64, i64,
-  //       i8 addrspace(1)* nocapture writeonly, i64, i64, <2 x i64>,
-  //       i8 addrspace(3)* nocapture readonly,  i64, i64, <2 x i64>,
-  //       <2 x i64>, i32)
-  //     local_unnamed_addr #4
-  //
-  thread _simdgroup_event_t*
-  __metal_simdgroup_async_copy_2d(
-    ulong, ulong,
-    device void *, ulong, ulong, ulong2,
-    const threadgroup void *, ulong, ulong, ulong2,
-    long2, int)
-    __asm("air.simdgroup_async_copy_2d.p1i8.p3i8");
-
-  // Invoking the generation of LLVM bitcode for async copies.
-  //
-  //   ; Function Attrs: convergent nounwind
-  //   declare void
-  //     @air.wait_simdgroup_events(i32, %struct._simdgroup_event_t** nocapture)
-  //     local_unnamed_addr #3
-  //
-  void __metal_wait_simdgroup_events(
-    int, thread _simdgroup_event_t**)
-    __asm("air.wait_simdgroup_events");
 
   #pragma METAL internals : enable
   namespace metal
@@ -116,53 +39,41 @@ func createMetalSimdgroupEvent() -> String {
     struct simdgroup_event {
       METAL_FUNC simdgroup_event() thread {}
 
+      // 1D copy: device -> threadgroup
       template <typename T>
       METAL_FUNC void async_copy(
         threadgroup T *dst,
         const device T *src,
         ulong n_elements
       ) thread {
-        event = __metal_simdgroup_async_copy_1d(
-          // Description of the data type.
-          sizeof(T),
-          alignof(T),
-
-          // Description of the arguments.
-          reinterpret_cast<threadgroup void *>(dst),
-          reinterpret_cast<const device void *>(src),
-          n_elements);
+        for (ulong i = 0; i < n_elements; i++) {
+          dst[i] = src[i];
+        }
       }
 
+      // 1D copy: threadgroup -> device
       template <typename T>
       METAL_FUNC void async_copy(
         device T *dst,
         const threadgroup T *src,
         ulong n_elements
       ) thread {
-        event = __metal_simdgroup_async_copy_1d(
-          // Description of the data type.
-          sizeof(T),
-          alignof(T),
-
-          // Description of the arguments.
-          reinterpret_cast<device void *>(dst),
-          reinterpret_cast<const threadgroup void *>(src),
-          n_elements);
+        for (ulong i = 0; i < n_elements; i++) {
+          dst[i] = src[i];
+        }
       }
 
+      // 2D copy: device -> threadgroup
       template <typename T>
       METAL_FUNC void async_copy(
-        // Description of the destination.
         threadgroup T *dst,
         ushort dst_elements_per_row,
         ushort2 dst_tile_dimensions,
 
-        // Description of the source.
         const device T *src,
         uint src_elements_per_row,
         ushort2 src_tile_dimensions,
 
-        // Other arguments.
         bool transpose_matrix = false,
         simdgroup_async_copy_clamp_mode clamp_mode =
           simdgroup_async_copy_clamp_mode::clamp_to_zero
@@ -171,80 +82,62 @@ func createMetalSimdgroupEvent() -> String {
           src_tile_dimensions = src_tile_dimensions.yx;
           dst_tile_dimensions = dst_tile_dimensions.yx;
         }
-        event = __metal_simdgroup_async_copy_2d(
-          // Description of the data type.
-          sizeof(T),
-          alignof(T),
+        ushort2 copy_size(
+          min(dst_tile_dimensions.x, src_tile_dimensions.x),
+          min(dst_tile_dimensions.y, src_tile_dimensions.y));
 
-          // Description of the destination.
-          reinterpret_cast<threadgroup void *>(dst),
-          ushort(dst_elements_per_row),
-          1,
-          ulong2(dst_tile_dimensions),
-
-          // Description of the source.
-          reinterpret_cast<const device void *>(src),
-          uint(src_elements_per_row),
-          1,
-          ulong2(src_tile_dimensions),
-
-          // Other arguments.
-          long2(0),
-          static_cast<int>(clamp_mode));
+        for (ushort r = 0; r < copy_size.y; r++) {
+          for (ushort c = 0; c < copy_size.x; c++) {
+            dst[r * dst_elements_per_row + c] =
+              src[r * src_elements_per_row + c];
+          }
+          if (clamp_mode == simdgroup_async_copy_clamp_mode::clamp_to_zero) {
+            for (ushort c = copy_size.x; c < dst_tile_dimensions.x; c++) {
+              dst[r * dst_elements_per_row + c] = T(0);
+            }
+          }
+        }
+        if (clamp_mode == simdgroup_async_copy_clamp_mode::clamp_to_zero) {
+          for (ushort r = copy_size.y; r < dst_tile_dimensions.y; r++) {
+            for (ushort c = 0; c < dst_tile_dimensions.x; c++) {
+              dst[r * dst_elements_per_row + c] = T(0);
+            }
+          }
+        }
       }
 
+      // 2D copy: threadgroup -> device
       template <typename T>
       METAL_FUNC void async_copy(
-        // Description of the destination.
         device T *dst,
         uint dst_elements_per_row,
         ushort2 dst_tile_dimensions,
 
-        // Description of the source.
         const threadgroup T *src,
         ushort src_elements_per_row,
         ushort2 src_tile_dimensions,
 
-        // Other arguments.
         bool transpose_matrix = false
       ) thread {
         if (transpose_matrix) {
           src_tile_dimensions = src_tile_dimensions.yx;
           dst_tile_dimensions = dst_tile_dimensions.yx;
         }
-        event = __metal_simdgroup_async_copy_2d(
-          // Description of the data type.
-          sizeof(T),
-          alignof(T),
+        ushort2 copy_size(
+          min(dst_tile_dimensions.x, src_tile_dimensions.x),
+          min(dst_tile_dimensions.y, src_tile_dimensions.y));
 
-          // Description of the destination.
-          reinterpret_cast<device void *>(dst),
-          uint(dst_elements_per_row),
-          1,
-          ulong2(dst_tile_dimensions),
-
-          // Description of the source.
-          reinterpret_cast<const threadgroup void *>(src),
-          ushort(src_elements_per_row),
-          1,
-          ulong2(src_tile_dimensions),
-
-          // Other arguments.
-          long2(0),
-          0);
+        for (ushort r = 0; r < copy_size.y; r++) {
+          for (ushort c = 0; c < copy_size.x; c++) {
+            dst[r * dst_elements_per_row + c] =
+              src[r * src_elements_per_row + c];
+          }
+        }
       }
 
       METAL_FUNC static void wait(int count, thread simdgroup_event *events) {
-        __metal_wait_simdgroup_events(
-          count, reinterpret_cast<thread _simdgroup_event_t**>(events));
+        // Synchronous copies are already complete — no-op.
       }
-
-    private:
-      // Invoking the generation of LLVM bitcode for async copies.
-      //
-      //   %"struct.metal::simdgroup_event" = type { %struct._simdgroup_event_t* }
-      //
-      thread _simdgroup_event_t* event;
     };
   } // namespace metal
   #pragma METAL internals : disable

@@ -12,6 +12,12 @@ public class MultiHeadAttention {
   private let device: MTLDevice
   private let commandQueue: MTLCommandQueue
   private var pipelineCache: [String: MTLComputePipelineState] = [:]
+  private let compileOptions: MTLCompileOptions = {
+    let opts = MTLCompileOptions()
+    // Generated kernels emit bfloat paths; force an MSL version that supports them.
+    opts.languageVersion = .version3_1
+    return opts
+  }()
 
   public init(device: MTLDevice) {
     self.device = device
@@ -343,7 +349,7 @@ public class MultiHeadAttention {
     }
 
     do {
-      let library = try device.makeLibrary(source: source, options: nil)
+      let library = try device.makeLibrary(source: source, options: compileOptions)
 
       let functionConstants = MTLFunctionConstantValues()
       descriptor.baseDescriptor.setFunctionConstants(functionConstants)

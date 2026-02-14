@@ -84,6 +84,12 @@ public class QuantizedAttention {
   private let commandQueue: MTLCommandQueue?  // Make optional to handle cleanup safely
   private var pipelineCache: [String: MTLComputePipelineState] = [:]
   private var isDisposed: Bool = false  // Track disposal state
+  private let compileOptions: MTLCompileOptions = {
+    let opts = MTLCompileOptions()
+    // Quantized kernels also generate bfloat code paths.
+    opts.languageVersion = .version3_1
+    return opts
+  }()
 
   public init(device: MTLDevice) {
     self.device = device
@@ -522,7 +528,7 @@ public class QuantizedAttention {
     }
 
     do {
-      let library = try device.makeLibrary(source: source, options: nil)
+      let library = try device.makeLibrary(source: source, options: compileOptions)
 
       let functionConstants = MTLFunctionConstantValues()
       descriptor.baseDescriptor.setFunctionConstants(functionConstants)
@@ -1034,7 +1040,7 @@ extension QuantizedAttention {
     }
 
     do {
-      let library = try device.makeLibrary(source: source, options: nil)
+      let library = try device.makeLibrary(source: source, options: compileOptions)
       guard let function = library.makeFunction(name: functionName) else {
         print("Error: Function '\(functionName)' not found in library")
         return nil
