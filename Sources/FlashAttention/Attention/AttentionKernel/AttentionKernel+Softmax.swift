@@ -291,10 +291,10 @@ extension AttentionKernel {
       (0.875 / \(logBase2E)) * -numeric_limits<\(registerName(.S))>::max();
 
       #pragma clang loop unroll(full)
-      for (ushort c = 0; c < \(blockDim); c += 8) {
-        auto S_elements = S_sram[c / 8].thread_elements();
+      for (ushort c_local = 0; c_local < \(blockDim); c_local += 8) {
+        auto S_elements = S_sram[c_local / 8].thread_elements();
 
-        \(useBitmaskOptimization ? generateBitmaskMasking() : generateElementwiseMasking())
+        \(useBitmaskOptimization ? generateBitmaskMasking(tileVar: "c_local") : generateElementwiseMasking(tileVar: "c_local"))
       }
     }
 
@@ -302,26 +302,29 @@ extension AttentionKernel {
   }
 
   func applyExternalMask() -> String {
-    """
+    let blockDim = blockDimensions.traversal
+    return """
     if (mask_buffer != nullptr && has_mask != 0) {
-      uint row_idx = \(parallelizationGroupOffset) + morton_offset.y;
-      uint col_base = \(traversalOffset) + c + morton_offset.x;
-
+      uint row_idx = \(unsafeParallelizationThreadOffset);
       if (row_idx < R) {
-        auto S_elements = S_sram[c / 8].thread_elements();
-
         #pragma clang loop unroll(full)
-        for (ushort index = 0; index < 2; ++index) {
-          uint col_idx = col_base + index;
-          if (col_idx < C) {
-            uint effective_num_heads = (num_heads_ptr != nullptr) ? *num_heads_ptr : 1u;
-            uint effective_batch = (num_heads_ptr != nullptr) ? batch_id : 0u;
-            uint effective_head = (num_heads_ptr != nullptr) ? head_id : 0u;
+        for (ushort c_local = 0; c_local < \(blockDim); c_local += 8) {
+          auto S_elements = S_sram[c_local / 8].thread_elements();
+          uint col_base = \(traversalOffset) + c_local + morton_offset.x;
 
-            ulong mask_index = (((ulong)effective_batch * (ulong)effective_num_heads) + (ulong)effective_head) * (ulong)R;
-            mask_index = (mask_index + (ulong)row_idx) * (ulong)C + (ulong)col_idx;
-            float mask_value = *(mask_buffer + mask_index);
-            (*S_elements)[index] += mask_value;
+          #pragma clang loop unroll(full)
+          for (ushort index = 0; index < 2; ++index) {
+            uint col_idx = col_base + index;
+            if (col_idx < C) {
+              uint effective_num_heads = (num_heads_ptr != nullptr) ? *num_heads_ptr : 1u;
+              uint effective_batch = (num_heads_ptr != nullptr) ? batch_id : 0u;
+              uint effective_head = (num_heads_ptr != nullptr) ? head_id : 0u;
+
+              ulong mask_index = (((ulong)effective_batch * (ulong)effective_num_heads) + (ulong)effective_head) * (ulong)R;
+              mask_index = (mask_index + (ulong)row_idx) * (ulong)C + (ulong)col_idx;
+              float mask_value = *(mask_buffer + mask_index);
+              (*S_elements)[index] += mask_value;
+            }
           }
         }
       }
@@ -331,33 +334,15 @@ extension AttentionKernel {
 
   // Auto-optimization heuristics based on comprehensive benchmarking
   private func shouldUseBitmaskOptimization() -> Bool {
-    // Head dimensions where bitmask consistently performs well
-    let headDim = headDimension
-
-    // Based on benchmark results: head dimensions 64 and 128 show strong bitmask preference
-    if headDim == 64 || headDim == 128 {
-      return true
-    }
-
-    // For smaller head dimensions, bitmask tends to be better
-    if headDim <= 96 {
-      return true
-    }
-
-    // For very large head dimensions, element-wise tends to be more stable
-    if headDim >= 192 {
-      return false
-    }
-
-    // Default to bitmask for intermediate sizes (good average performance)
-    return true
+    // Prefer the simpler element-wise masking path for correctness stability.
+    false
   }
 
-  private func generateBitmaskMasking() -> String {
+  private func generateBitmaskMasking(tileVar: String) -> String {
     """
               // GLUON-inspired vectorized masking for Metal SIMD (Auto-optimized)
-              uint row_idx = \(parallelizationGroupOffset) + morton_offset.y;
-              uint col_base = \(traversalOffset) + c + morton_offset.x;
+              uint row_idx = \(unsafeParallelizationThreadOffset);
+              uint col_base = \(traversalOffset) + \(tileVar) + morton_offset.x;
 
               // Optimized causal masking using bitmask approach
               if (IS_CAUSAL) {
@@ -404,14 +389,14 @@ extension AttentionKernel {
     """
   }
 
-  private func generateElementwiseMasking() -> String {
+  private func generateElementwiseMasking(tileVar: String) -> String {
     """
               // Traditional element-wise masking (Auto-optimized for large problems)
-              uint row_idx = \(parallelizationGroupOffset) + morton_offset.y;
+              uint row_idx = \(unsafeParallelizationThreadOffset);
 
               #pragma clang loop unroll(full)
               for (ushort index = 0; index < 2; ++index) {
-                uint col_idx = \(traversalOffset) + c + morton_offset.x + index;
+                uint col_idx = \(traversalOffset) + \(tileVar) + morton_offset.x + index;
 
                 bool should_mask = false;
 

@@ -64,6 +64,8 @@ public extension AttentionKernel {
         uint num_heads = *num_heads_ptr;
         uint num_kv_heads = *num_kv_heads_ptr;
         uint head_dimension = *head_dimension_ptr;
+        uint q_sequence_length = R;
+        uint kv_sequence_length = C;
         uint sequence_length = *sequence_length_ptr;
 
         // Calculate buffer offsets for multi-head attention
@@ -82,22 +84,21 @@ public extension AttentionKernel {
 
         if (Q_strides != nullptr) {
           // Use stride-based offset calculation for non-contiguous tensors
-          // Assuming 4D tensor layout: [batch, seq, heads, dim] or [batch, heads, seq, dim]
-          // Strides tell us how to calculate the actual memory offset
-          q_batch_head_offset = batch_id * Q_strides[0] + head_id * Q_strides[2];
+          // The bridge standardizes to [batch, heads, seq, dim].
+          q_batch_head_offset = batch_id * Q_strides[0] + head_id * Q_strides[1];
         } else {
           // Fallback to contiguous layout assumption
-          q_batch_head_offset = (batch_id * num_heads + head_id) * sequence_length * head_dimension;
+          q_batch_head_offset = (batch_id * num_heads + head_id) * q_sequence_length * head_dimension;
         }
 
         if (K_strides != nullptr && V_strides != nullptr) {
-          kv_batch_head_offset = batch_id * K_strides[0] + kv_head_id * K_strides[2];
+          kv_batch_head_offset = batch_id * K_strides[0] + kv_head_id * K_strides[1];
         } else {
-          kv_batch_head_offset = (batch_id * num_kv_heads + kv_head_id) * sequence_length * head_dimension;
+          kv_batch_head_offset = (batch_id * num_kv_heads + kv_head_id) * kv_sequence_length * head_dimension;
         }
 
         if (O_strides != nullptr) {
-          o_batch_head_offset = batch_id * O_strides[0] + head_id * O_strides[2];
+          o_batch_head_offset = batch_id * O_strides[0] + head_id * O_strides[1];
         } else {
           o_batch_head_offset = q_batch_head_offset;  // Output has same shape as query
         }
